@@ -76,7 +76,9 @@ def _days_running(status: dict) -> str:
     days = delta.days
     if days < 1:
         hours = int(delta.total_seconds() // 3600)
-        return f"{hours} \u0447" if hours else "<1 \u0447"
+        if hours:
+            return f"{hours} \u0447"
+        return "\u043C\u0435\u043D\u044C\u0448\u0435 \u0447\u0430\u0441\u0430"
     return f"{days} \u0434\u043D"
 
 
@@ -188,6 +190,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
 
 
 
