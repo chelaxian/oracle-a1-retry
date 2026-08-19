@@ -1,9 +1,16 @@
-"""Long-polling Telegram bot exposing a protected /status command."""
+"""Long-polling Telegram bot exposing a protected multi-country /status command.
+
+Countries are auto-discovered from RUNTIME_ROOT/<country>/retry-status.json.
+Missing countries (not deployed yet) are skipped without raising errors.
+"""
 
 from __future__ import annotations
 
+import html
 import os
+import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
@@ -11,31 +18,129 @@ from dotenv import load_dotenv
 
 from retry_status import load_status
 
-
-load_dotenv("oci.env")
-RUNTIME_DIR = Path(os.getenv("RUNTIME_DIR", ".")).resolve()
-STATUS_FILE = Path(os.getenv("RETRY_STATUS_FILE", RUNTIME_DIR / "retry-status.json"))
-TOKEN_FILE = Path(os.getenv("TELEGRAM_BOT_TOKEN_FILE", RUNTIME_DIR / "telegram_bot_token"))
+RUNTIME_ROOT = Path(os.getenv("RUNTIME_ROOT", "/opt/oracle-instance-retry/runtime")).resolve()
+load_dotenv(RUNTIME_ROOT / "telegram.env")
+TOKEN_FILE = Path(os.getenv("TELEGRAM_BOT_TOKEN_FILE", RUNTIME_ROOT / "telegram_bot_token"))
 ALLOWED_CHAT_IDS = {
     value.strip() for value in os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").split(",") if value.strip()
+}
+DAILY_SUMMARY_HOUR_UTC = int(os.getenv("DAILY_SUMMARY_HOUR_UTC", "6").strip() or "6")
+
+KNOWN_COUNTRY_ORDER = ["uk", "it", "fr", "uae"]
+
+COUNTRY_LABELS = {
+    "uk": "\U0001F1EC\U0001F1E7 UK (London)",
+    "it": "\U0001F1EE\U0001F1F9 IT (Milan)",
+    "fr": "\U0001F1EB\U0001F1F7 FR",
+    "uae": "\U0001F1E6\U0001F1EA UAE",
+}
+
+OUTCOME_ICONS = {
+    "success": "\u2705",
+    "failure": "\u274C",
+    "attempting": "\u23F3",
+    "not_started": "\u26AA",
 }
 
 
 def send_message(base_url: str, chat_id: int, text: str) -> None:
-    requests.post(f"{base_url}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=30).raise_for_status()
+    requests.post(
+        f"{base_url}/sendMessage",
+        json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
+        timeout=30,
+    ).raise_for_status()
 
 
-def format_status() -> str:
-    status = load_status(STATUS_FILE)
+def discover_countries() -> list[str]:
+    if not RUNTIME_ROOT.is_dir():
+        return []
+    found = {
+        entry.name.lower()
+        for entry in RUNTIME_ROOT.iterdir()
+        if entry.is_dir() and (entry / "retry-status.json").is_file()
+    }
+    ordered = [c for c in KNOWN_COUNTRY_ORDER if c in found]
+    ordered += sorted(found - set(ordered))
+    return ordered
+
+
+def _days_running(status: dict) -> str:
+    started = status.get("firstAttemptAt")
+    if not started:
+        return "\u2014"
+    try:
+        started_dt = datetime.fromisoformat(started)
+    except ValueError:
+        return "\u2014"
+    delta = datetime.now(timezone.utc) - started_dt
+    days = delta.days
+    if days < 1:
+        hours = int(delta.total_seconds() // 3600)
+        return f"{hours} \u0447" if hours else "<1 \u0447"
+    return f"{days} \u0434\u043D"
+
+
+def _country_block(country: str) -> str:
+    status_file = RUNTIME_ROOT / country / "retry-status.json"
+    status = load_status(status_file)
+    label = COUNTRY_LABELS.get(country, country.upper())
+    icon = OUTCOME_ICONS.get(status["lastOutcome"], "\u2753")
+    updated = status["updatedAt"] or "\u043D\u0438\u043A\u043E\u0433\u0434\u0430"
+    last_message = html.escape((status["lastMessage"] or "")[:500])
+    days = _days_running(status)
     return (
-        "OCI A1 retry status\n"
-        f"Requests: {status['attempts']}\n"
-        f"Successful: {status['successes']}\n"
-        f"Failed: {status['failures']}\n"
-        f"Last outcome: {status['lastOutcome']}\n"
-        f"Updated (UTC): {status['updatedAt'] or 'never'}\n\n"
-        f"Last response:\n{status['lastMessage']}"
+        f"<b>{label}</b>\n"
+        f"{icon} \u0421\u0442\u0430\u0442\u0443\u0441: <code>{html.escape(status['lastOutcome'])}</code>\n"
+        f"\u23F1 \u0412\u044B\u043F\u043E\u043B\u043D\u044F\u0435\u0442\u0441\u044F: <b>{days}</b>\n"
+        f"\U0001F501 \u0417\u0430\u043F\u0440\u043E\u0441\u043E\u0432: <b>{status['attempts']}</b>\n"
+        f"\u2705 \u0423\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['successes']}</b>\n"
+        f"\u274C \u041D\u0435\u0443\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['failures']}</b>\n"
+        f"\U0001F553 \u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E (UTC): <code>{updated}</code>\n"
+        f"\U0001F4AC \u041F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043E\u0442\u0432\u0435\u0442:\n"
+        f"<pre>{last_message}</pre>"
     )
+
+
+def format_status(requested: str) -> str:
+    countries = discover_countries()
+    if not countries:
+        return "\u26A0\uFE0F \u041D\u0438 \u043E\u0434\u043D\u043E\u0433\u043E \u0441\u043A\u0440\u0438\u043F\u0442\u0430 \u0435\u0449\u0451 \u043D\u0435 \u0440\u0430\u0437\u0432\u0451\u0440\u043D\u0443\u0442\u043E."
+
+    requested = requested.lower().strip()
+    if requested in ("", "all"):
+        blocks = [_country_block(c) for c in countries]
+        header = "\U0001F4CA <b>OCI A1 retry \u2014 \u0432\u0441\u0435 \u0441\u0442\u0440\u0430\u043D\u044B</b>"
+        sep = "\n" + ("\u2015" * 20) + "\n"
+        return header + sep + sep.join(blocks)
+
+    if requested not in countries:
+        available = ", ".join(f"<code>{c}</code>" for c in countries) or "\u043D\u0435\u0442 \u0440\u0430\u0437\u0432\u0451\u0440\u043D\u0443\u0442\u044B\u0445 \u0441\u043A\u0440\u0438\u043F\u0442\u043E\u0432"
+        return (
+            f"\u26A0\uFE0F \u0421\u043A\u0440\u0438\u043F\u0442 <code>{html.escape(requested)}</code> \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u0438\u043B\u0438 \u0435\u0449\u0451 \u043D\u0435 \u0440\u0430\u0437\u0432\u0451\u0440\u043D\u0443\u0442.\n"
+            f"\u0414\u043E\u0441\u0442\u0443\u043F\u043D\u044B: {available}"
+        )
+
+    header = "\U0001F4CA <b>OCI A1 retry status</b>"
+    sep = "\n" + ("\u2015" * 20) + "\n"
+    return header + sep + _country_block(requested)
+
+
+def _daily_summary_loop(base_url: str) -> None:
+    last_sent_date = None
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            if now.hour == DAILY_SUMMARY_HOUR_UTC and now.date() != last_sent_date:
+                message = "\U0001F4C5 \u0415\u0436\u0435\u0434\u043D\u0435\u0432\u043D\u0430\u044F \u0441\u0432\u043E\u0434\u043A\u0430\n\n" + format_status("all")
+                for chat_id in ALLOWED_CHAT_IDS:
+                    try:
+                        send_message(base_url, int(chat_id), message)
+                    except (requests.RequestException, ValueError):
+                        pass
+                last_sent_date = now.date()
+        except Exception:
+            pass
+        time.sleep(60)
 
 
 def main() -> None:
@@ -43,6 +148,10 @@ def main() -> None:
     if not token:
         raise RuntimeError("Telegram bot token file is empty")
     base_url = f"https://api.telegram.org/bot{token}"
+
+    summary_thread = threading.Thread(target=_daily_summary_loop, args=(base_url,), daemon=True)
+    summary_thread.start()
+
     offset = None
     while True:
         try:
@@ -61,15 +170,24 @@ def main() -> None:
                 if not chat_id:
                     continue
                 if text.startswith("/id") or text.startswith("/start"):
-                    send_message(base_url, chat_id, f"Your chat ID: {chat_id}. Add it to TELEGRAM_ALLOWED_CHAT_IDS to enable /status.")
+                    send_message(
+                        base_url,
+                        chat_id,
+                        f"Your chat ID: <code>{chat_id}</code>. Add it to TELEGRAM_ALLOWED_CHAT_IDS to enable /status.",
+                    )
                 elif text.startswith("/status"):
                     if str(chat_id) not in ALLOWED_CHAT_IDS:
-                        send_message(base_url, chat_id, "Access denied. Send /id, then add that ID to TELEGRAM_ALLOWED_CHAT_IDS.")
+                        send_message(base_url, chat_id, "\u26D4 Access denied. Send /id, then add that ID to TELEGRAM_ALLOWED_CHAT_IDS.")
                     else:
-                        send_message(base_url, chat_id, format_status())
+                        parts = text.split(maxsplit=1)
+                        arg = parts[1].strip() if len(parts) > 1 else "all"
+                        send_message(base_url, chat_id, format_status(arg))
         except requests.RequestException:
             time.sleep(10)
 
 
 if __name__ == "__main__":
     main()
+
+
+

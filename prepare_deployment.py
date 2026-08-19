@@ -1,5 +1,13 @@
 """Build a secret-bearing deployment directory from local OCI exports.
 
+Produces per-country secrets under a local .deploy-<country> directory that
+mirror the multi-country server layout:
+
+    /opt/oracle-instance-retry/runtime/<country>/oci_config
+    /opt/oracle-instance-retry/runtime/<country>/oci_api_private_key.pem
+    /opt/oracle-instance-retry/runtime/<country>/instance_ssh_key.pub
+    /opt/oracle-instance-retry/runtime/<country>/oci.env
+
 The script intentionally never prints OCIDs, keys, tokens, or request bodies.
 """
 
@@ -8,7 +16,6 @@ from __future__ import annotations
 import json
 import re
 import shutil
-import sys
 import argparse
 from pathlib import Path
 
@@ -29,7 +36,10 @@ def require(data: dict, name: str) -> object:
 
 
 def main(args: argparse.Namespace) -> None:
-    source_dir = Path(__file__).resolve().parent
+    country = args.country.strip().lower()
+    if not re.fullmatch(r"[a-z0-9]+", country):
+        raise ValueError("--country must be a short lowercase code, e.g. uk, it, fr, uae")
+
     har_path = Path(args.har).resolve()
     config_preview_path = Path(args.config_preview).resolve()
     private_key_path = Path(args.private_key).resolve()
@@ -55,7 +65,9 @@ def main(args: argparse.Namespace) -> None:
 
     if deploy_dir.exists():
         shutil.rmtree(deploy_dir)
-    deploy_dir.mkdir(mode=0o700)
+    deploy_dir.mkdir(mode=0o700, parents=True)
+
+    remote_country_dir = f"/opt/oracle-instance-retry/runtime/{country}"
 
     config_text = config_preview_path.read_text(encoding="utf-8")
     section_start = re.search(r"(?m)^\[DEFAULT\]\s*$", config_text)
@@ -67,23 +79,18 @@ def main(args: argparse.Namespace) -> None:
             raise ValueError(f"Config preview is missing {field}")
     config_text = re.sub(
         r"(?m)^key_file=.*$",
-        "key_file=/opt/oracle-instance-retry/runtime/oci_api_private_key.pem",
+        f"key_file={remote_country_dir}/oci_api_private_key.pem",
         config_text,
     )
     if "key_file=" not in config_text:
-        config_text += "\nkey_file=/opt/oracle-instance-retry/runtime/oci_api_private_key.pem\n"
+        config_text += f"\nkey_file={remote_country_dir}/oci_api_private_key.pem\n"
     (deploy_dir / "oci_config").write_text(config_text, encoding="utf-8")
     shutil.copy2(private_key_path, deploy_dir / "oci_api_private_key.pem")
     shutil.copy2(ssh_public_key_path, deploy_dir / "instance_ssh_key.pub")
-    if args.telegram_token:
-        telegram_token_path = Path(args.telegram_token).resolve()
-        if not telegram_token_path.is_file():
-            raise FileNotFoundError(telegram_token_path)
-        shutil.copy2(telegram_token_path, deploy_dir / "telegram_bot_token")
 
     ad = str(require(body, "availabilityDomain"))
     env = {
-        "OCI_CONFIG": "/opt/oracle-instance-retry/runtime/oci_config",
+        "OCI_CONFIG": f"{remote_country_dir}/oci_config",
         "OCI_COMPARTMENT_ID": require(body, "compartmentId"),
         "OCI_AVAILABILITY_DOMAIN": ad,
         "OCT_FREE_AD": ad.rsplit(":", 1)[-1],
@@ -94,7 +101,7 @@ def main(args: argparse.Namespace) -> None:
         "OCPUS": require(shape, "ocpus"),
         "MEMORY_GB": require(shape, "memoryInGBs"),
         "REQUEST_WAIT_TIME_SECS": "60",
-        "SSH_AUTHORIZED_KEYS_FILE": "/opt/oracle-instance-retry/instance_ssh_key.pub",
+        "SSH_AUTHORIZED_KEYS_FILE": f"{remote_country_dir}/instance_ssh_key.pub",
         "ASSIGN_PUBLIC_IP": vnic.get("assignPublicIp", False),
         "ASSIGN_PRIVATE_DNS_RECORD": vnic.get("assignPrivateDnsRecord", True),
         "ASSIGN_IPV6_IP": vnic.get("assignIpv6Ip", False),
@@ -109,9 +116,7 @@ def main(args: argparse.Namespace) -> None:
         "EMAIL": "",
         "EMAIL_PASSWORD": "",
         "DISCORD_WEBHOOK": "",
-        "RETRY_STATUS_FILE": "/opt/oracle-instance-retry/runtime/retry-status.json",
-        "TELEGRAM_BOT_TOKEN_FILE": "/opt/oracle-instance-retry/runtime/telegram_bot_token",
-        "TELEGRAM_ALLOWED_CHAT_IDS": "",
+        "RETRY_STATUS_FILE": f"{remote_country_dir}/retry-status.json",
     }
     (deploy_dir / "oci.env").write_text(
         "\n".join(f"{key}={env_value(value)}" for key, value in env.items()) + "\n",
@@ -119,16 +124,20 @@ def main(args: argparse.Namespace) -> None:
     )
     for item in deploy_dir.iterdir():
         item.chmod(0o600)
-    print("Deployment secrets prepared without disclosure.")
+    print(f"Deployment secrets for '{country}' prepared without disclosure.")
 
 
 if __name__ == "__main__":
     credentials_dir = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--country", required=True, help="Short lowercase code, e.g. uk, it, fr, uae")
     parser.add_argument("--har", default=credentials_dir / "cloud.oracle.com.har")
     parser.add_argument("--config-preview", default=credentials_dir / "Fingerprint.txt")
     parser.add_argument("--private-key", default=credentials_dir / "oci_api_private_key.pem")
     parser.add_argument("--ssh-public-key", default=credentials_dir / "instance_ssh_key.pub")
-    parser.add_argument("--telegram-token")
-    parser.add_argument("--output", default=Path(__file__).resolve().parent / ".deploy")
-    main(parser.parse_args())
+    parser.add_argument("--output", default=None, help="Defaults to ./.deploy-<country>")
+    parsed = parser.parse_args()
+    if parsed.output is None:
+        parsed.output = Path(__file__).resolve().parent / f".deploy-{parsed.country.strip().lower()}"
+    main(parsed)
+

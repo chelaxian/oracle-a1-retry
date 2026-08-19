@@ -1,54 +1,96 @@
-# OCI A1 Boot Volume Retry
+# OCI A1 Boot Volume Retry — мультистрановой
 
-Переносимый сервис для восстановления OCI Ampere A1 из boot volume, когда Console возвращает `Out of capacity`. Он выполняет API-ретраи, записывает статистику и отдаёт её через Telegram-команду `/status`.
+Переносимый набор сервисов для восстановления OCI Ampere A1 из boot volume, когда Console возвращает `Out of capacity`. Каждая страна/тенант — свой независимый ретрай-воркер (`oracle-instance-retry@<country>.service`), а единый Telegram-бот с командой `/status` показывает сводку по всем странам сразу.
 
-Сервис не обходит квоты: для Always Free настройка рассчитана на суммарные `2 OCPU / 12 GB`.
+Сервис не обходит квоты: для Always Free настройка рассчитана на суммарные `2 OCPU / 12 GB` на арендатора.
 
 ## Возможности
 
-- запуск `VM.Standard.A1.Flex` из конкретного boot volume;
+- запуск `VM.Standard.A1.Flex` из конкретного boot volume, отдельно на каждую страну/тенант;
 - получение AD, compartment, subnet и настроек VNIC из очищенного HAR;
 - повтор каждые 60 секунд только при временных ошибках capacity;
 - остановка при ошибках прав или конфигурации;
-- `retry-status.json`: запросы, успехи, ошибки, последний ответ;
-- Telegram-бот с защищённой командой `/status`.
+- `retry-status.json` на страну: запросы, успехи, ошибки, последний ответ, дата первого запроса;
+- один Telegram-бот на всех: `/status`, `/status uk`, `/status it`, `/status fr`, `/status uae`, `/status all`;
+- HTML-форматирование ответа бота (жирный, код, счётчик дней работы);
+- ежедневная сводка по всем странам в Telegram в 9:00 (Europe/Istanbul);
+- отсутствующие страны (ещё не развёрнутые) бот просто пропускает, не падая.
+
+## Архитектура на сервере
+
+```text
+/opt/oracle-instance-retry/
+├── source/                         # общий код, один на все страны
+│   ├── main.py                     # OCI retry worker
+│   ├── retry_status.py             # счётчики и последнее сообщение
+│   ├── telegram_status_bot.py      # Telegram bot (мультистрановой)
+│   ├── requirements.txt
+│   └── .venv/                      # общее виртуальное окружение
+└── runtime/
+    ├── telegram_bot_token          # токен бота (один на всех)
+    ├── telegram.env                # TELEGRAM_ALLOWED_CHAT_IDS, DAILY_SUMMARY_HOUR_UTC
+    ├── uk/
+    │   ├── oci_config
+    │   ├── oci_api_private_key.pem
+    │   ├── instance_ssh_key.pub
+    │   ├── oci.env
+    │   └── retry-status.json       # создаётся автоматически
+    ├── it/
+    │   └── ...та же структура...
+    ├── fr/                         # появится, когда будет развёрнута
+    └── uae/                        # появится, когда будет развёрнута
+```
+
+Каждая страна = отдельный экземпляр systemd-юнита `oracle-instance-retry@<country>.service`, использующий общий шаблон `oracle-instance-retry@.service`. Бот работает одним процессом `oracle-instance-telegram.service`, сканирует `runtime/*/retry-status.json` и подставляет только то, что реально развёрнуто.
 
 ## Безопасность
 
-Никогда не коммитьте приватный OCI key, Telegram token, HAR с cookie/Authorization, `oci_config`, `oci.env` или `runtime`. Они исключены через `.gitignore`.
+Никогда не коммитьте приватный OCI key, Telegram token, HAR с cookie/Authorization, `oci_config`, `oci.env`, `telegram.env` или каталоги `.deploy-*`/`runtime`. Они исключены через `.gitignore`.
 
 Нужен именно **API signing key**, а не OCI auth token и не personal access token.
 
-## Подготовка секретов на локальном ПК
+## Подготовка секретов для новой страны (на локальном ПК)
 
-Создайте папку `secrets` вне репозитория:
+Создайте отдельную папку с секретами для каждой страны (например `C:\Users\...\ORACLE\IT`):
 
 | Файл | Содержимое |
 | --- | --- |
-| `cloud.oracle.com.har` | Очищенный HAR запроса `POST /20160918/instances`. |
-| `oci_config_preview.txt` | **Configuration file preview** из Oracle Console: `[DEFAULT]`, `user`, `fingerprint`, `tenancy`, `region`, `key_file`. |
-| `oci_api_private_key.pem` | Приватный OCI API signing key. |
-| `instance_ssh_key.pub` | Public SSH key для новой ВМ. |
-| `telegram_bot_token` | Необязательный token BotFather, одна строка. |
+| `cloud.oracle.com.har` | Очищенный HAR запроса `POST /20160918/instances` для нужного тенанта/региона. |
+| Файл с превью конфига (например `Fingerprint.txt`) | **Configuration file preview** из Oracle Console: `[DEFAULT]`, `user`, `fingerprint`, `tenancy`, `region`, `key_file`. |
+| `*.pem` (приватный ключ) | Приватный OCI API signing key. |
+| `*.pub` | Public SSH key для новой ВМ. |
+| `TG_TOKEN.txt` | Токен BotFather (нужен только один раз, для первой страны — бот общий). |
 
-Путь создания OCI key: **Profile icon → User settings → Resources → API keys → Add API key → Generate API key pair → Download private key → Add**.
+### Точный путь для создания OCI API-ключа
 
-Соберите закрытую папку `.deploy`:
+1. Откройте [cloud.oracle.com](https://cloud.oracle.com) → иконка профиля в правом верхнем углу.
+2. **My profile** (или **User settings**).
+3. В левом меню раздел **Resources** → **API keys**.
+4. Кнопка **Add API key**.
+5. Выберите **Generate API key pair** → **Download private key** (обязательно, публичный можно не скачивать — Oracle сохранит его сам).
+6. Нажмите **Add**.
+7. Oracle покажет **Configuration file preview** — это и есть файл с `[DEFAULT]`/`user`/`fingerprint`/`tenancy`/`region`. Скопируйте текст целиком в файл на диске.
+
+Прямая ссылка (для уже открытого домена): `https://cloud.oracle.com/identity/domains/my-profile/api-keys`.
+
+### Сборка закрытой папки .deploy-<country>
 
 ```powershell
 python .\prepare_deployment.py `
-  --har C:\path\to\secrets\cloud.oracle.com.har `
-  --config-preview C:\path\to\secrets\oci_config_preview.txt `
-  --private-key C:\path\to\secrets\oci_api_private_key.pem `
-  --ssh-public-key C:\path\to\secrets\instance_ssh_key.pub `
-  --telegram-token C:\path\to\secrets\telegram_bot_token
+  --country it `
+  --har C:\path\to\secrets\IT\cloud.oracle.com.har `
+  --config-preview C:\path\to\secrets\IT\Fingerprint.txt `
+  --private-key C:\path\to\secrets\IT\oci_api_private_key.pem `
+  --ssh-public-key C:\path\to\secrets\IT\instance_ssh_key.pub
 ```
 
-В `.deploy/` появятся `oci_config`, `oci_api_private_key.pem`, `instance_ssh_key.pub`, `oci.env` и `telegram_bot_token`. Не передавайте эту папку через Git.
+В `.deploy-it/` появятся `oci_config`, `oci_api_private_key.pem`, `instance_ssh_key.pub` и `oci.env`, уже настроенные на путь `/opt/oracle-instance-retry/runtime/it/...`. Не передавайте эту папку через Git — она в `.gitignore`.
 
-## Развёртывание на Ubuntu
+## Развёртывание новой страны на Ubuntu-сервере
 
-Нужны root-доступ по SSH, Python 3.10+ и Git.
+Нужны root-доступ по SSH, Python 3.10+ и Git. Общий код (`source/`) разворачивается один раз, дальше для каждой новой страны нужно только добавить runtime-каталог и включить юнит.
+
+### Первый запуск на сервере (один раз для всего проекта)
 
 ```bash
 git clone https://github.com/YOUR_ACCOUNT/oracle-a1-retry.git
@@ -56,52 +98,97 @@ cd oracle-a1-retry
 sudo install -d -m 700 /opt/oracle-instance-retry/runtime
 sudo install -d -m 755 /opt/oracle-instance-retry/source
 sudo cp main.py retry_status.py telegram_status_bot.py requirements.txt /opt/oracle-instance-retry/source/
-sudo cp .deploy/oci_config .deploy/oci_api_private_key.pem .deploy/instance_ssh_key.pub .deploy/oci.env /opt/oracle-instance-retry/runtime/
-sudo cp .deploy/telegram_bot_token /opt/oracle-instance-retry/runtime/  # если нужен Telegram
-sudo chmod 600 /opt/oracle-instance-retry/runtime/oci_config /opt/oracle-instance-retry/runtime/oci_api_private_key.pem /opt/oracle-instance-retry/runtime/oci.env /opt/oracle-instance-retry/runtime/telegram_bot_token
 sudo python3 -m venv /opt/oracle-instance-retry/source/.venv
 sudo /opt/oracle-instance-retry/source/.venv/bin/pip install -r /opt/oracle-instance-retry/source/requirements.txt
-sudo cp oracle-instance-retry.service oracle-instance-telegram.service /etc/systemd/system/
+
+# Telegram bot token — один на все страны
+sudo cp .deploy-it/../telegram_bot_token /opt/oracle-instance-retry/runtime/telegram_bot_token 2>/dev/null || true
+printf 'TELEGRAM_ALLOWED_CHAT_IDS=YOUR_CHAT_ID\nDAILY_SUMMARY_HOUR_UTC=6\n' | sudo tee /opt/oracle-instance-retry/runtime/telegram.env
+sudo chmod 600 /opt/oracle-instance-retry/runtime/telegram_bot_token /opt/oracle-instance-retry/runtime/telegram.env
+
+sudo cp oracle-instance-retry@.service oracle-instance-telegram.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now oracle-instance-retry.service oracle-instance-telegram.service
+sudo systemctl enable --now oracle-instance-telegram.service
 ```
 
-Если Telegram не нужен, не копируйте token и не включайте `oracle-instance-telegram.service`.
+`DAILY_SUMMARY_HOUR_UTC=6` соответствует 9:00 по Europe/Istanbul (UTC+3, без перехода на летнее время).
 
-## Telegram `/status`
+### Добавление каждой новой страны (uk, it, fr, uae, ...)
 
-После запуска отправьте боту `/id` и получите свой числовой `chat ID`. На сервере добавьте его в `/opt/oracle-instance-retry/runtime/oci.env`:
+```bash
+sudo install -d -m 700 /opt/oracle-instance-retry/runtime/<country>
+sudo cp .deploy-<country>/oci_config .deploy-<country>/oci_api_private_key.pem \
+        .deploy-<country>/instance_ssh_key.pub .deploy-<country>/oci.env \
+        /opt/oracle-instance-retry/runtime/<country>/
+sudo chmod 600 /opt/oracle-instance-retry/runtime/<country>/{oci_config,oci_api_private_key.pem,oci.env}
+sudo chmod 644 /opt/oracle-instance-retry/runtime/<country>/instance_ssh_key.pub
+
+sudo systemctl enable --now oracle-instance-retry@<country>.service
+```
+
+Бот подхватит новую страну автоматически — как только в `runtime/<country>/` появится `retry-status.json` (создаётся сразу после первого запроса воркера), `/status <country>` и `/status all` начнут её показывать.
+
+Если Telegram не нужен вовсе, не включайте `oracle-instance-telegram.service`.
+
+## Telegram
+
+После первого запуска бота отправьте ему `/id` и получите свой числовой `chat ID`. Добавьте его в `/opt/oracle-instance-retry/runtime/telegram.env`:
 
 ```text
 TELEGRAM_ALLOWED_CHAT_IDS=123456789
 ```
 
-Для нескольких пользователей используйте ID через запятую и перезапустите бота:
+Для нескольких пользователей — через запятую. После изменения перезапустите бота:
 
 ```bash
 sudo systemctl restart oracle-instance-telegram.service
 ```
 
-`/status` показывает число запросов, успешных и неуспешных попыток, последний результат и последнее сообщение. До настройки allowlist доступен только `/id`.
+### Команды
+
+| Команда | Что делает |
+| --- | --- |
+| `/id` | Показать chat ID для настройки allowlist. |
+| `/status` или `/status all` | Сводка по всем развёрнутым странам. |
+| `/status uk` | Статус только по UK. |
+| `/status it` | Статус только по IT. |
+| `/status fr` / `/status uae` | Появятся, когда страна будет развёрнута; до этого бот вежливо сообщит, что скрипт ещё не развёрнут. |
+
+Каждый блок статуса показывает: исход (успех/ошибка/в процессе), сколько дней воркер уже выполняется, число запросов, успехов, ошибок, время последнего обновления и текст последнего ответа Oracle.
+
+До настройки allowlist доступен только `/id`.
+
+### Ежедневная сводка
+
+В 9:00 (Europe/Istanbul) бот сам присылает каждому chat ID из `TELEGRAM_ALLOWED_CHAT_IDS` полную сводку `/status all`. Страны, которые ещё не развёрнуты, в сводку просто не попадают — бот не падает и не шлёт ошибок.
 
 ## Проверка
 
 ```bash
-systemctl status oracle-instance-retry.service oracle-instance-telegram.service
-journalctl -u oracle-instance-retry.service -f
+systemctl status oracle-instance-retry@uk.service oracle-instance-retry@it.service oracle-instance-telegram.service
+journalctl -u oracle-instance-retry@uk.service -f
 journalctl -u oracle-instance-telegram.service -f
-cat /opt/oracle-instance-retry/runtime/retry-status.json
+cat /opt/oracle-instance-retry/runtime/uk/retry-status.json
+cat /opt/oracle-instance-retry/runtime/it/retry-status.json
 ```
 
-После успеха появится `/opt/oracle-instance-retry/runtime/INSTANCE_CREATED`, а retry-service завершится штатно.
+После успеха в `runtime/<country>/` появится `INSTANCE_CREATED`, а соответствующий `retry@<country>.service` завершится штатно (остальные страны продолжат работать независимо).
 
-## Структура
+## Тиражирование на другой сервер
+
+1. Клонируйте репозиторий на новый сервер и один раз выполните раздел «Первый запуск на сервере» (source + бот).
+2. На локальном ПК подготовьте секреты новой страны (HAR + ключи) и запустите `prepare_deployment.py --country <code>`.
+3. Скопируйте `.deploy-<code>/` на сервер, разложите по `runtime/<code>/`, включите `oracle-instance-retry@<code>.service`.
+4. Добавьте свой chat ID в `telegram.env` на новом сервере, если нужен отдельный бот, либо используйте общий бот, если сервер один.
+
+## Структура репозитория
 
 ```text
-main.py                           OCI retry worker
-retry_status.py                   счётчики и последнее сообщение
-telegram_status_bot.py            Telegram long-polling bot
-prepare_deployment.py             создание закрытой .deploy из HAR и ключей
-oracle-instance-retry.service     systemd retry worker
-oracle-instance-telegram.service  systemd Telegram bot
+main.py                              OCI retry worker (без изменений на страну)
+retry_status.py                      счётчики, последнее сообщение, дата первого запроса
+telegram_status_bot.py               мультистрановой Telegram bot
+prepare_deployment.py                сборка .deploy-<country> из HAR и ключей
+oracle-instance-retry@.service       systemd template: один юнит на страну
+oracle-instance-telegram.service     systemd unit для Telegram-бота
 ```
+

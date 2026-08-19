@@ -16,6 +16,7 @@ def _default() -> dict:
         "lastOutcome": "not_started",
         "lastMessage": "No OCI launch request has been made yet.",
         "updatedAt": None,
+        "firstAttemptAt": None,
     }
 
 
@@ -44,6 +45,8 @@ def record_attempt(
     data = load_status(path)
     if increment_attempt:
         data["attempts"] += 1
+        if not data.get("firstAttemptAt"):
+            data["firstAttemptAt"] = datetime.now(timezone.utc).isoformat()
     if increment_success:
         data["successes"] += 1
     if increment_failure:

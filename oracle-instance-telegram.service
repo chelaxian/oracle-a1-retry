@@ -1,5 +1,5 @@
 [Unit]
-Description=OCI retry Telegram status bot
+Description=OCI retry Telegram status bot (multi-country)
 Wants=network-online.target
 After=network-online.target
 
@@ -7,6 +7,7 @@ After=network-online.target
 Type=simple
 WorkingDirectory=/opt/oracle-instance-retry/runtime
 Environment=PYTHONUNBUFFERED=1
+Environment=RUNTIME_ROOT=/opt/oracle-instance-retry/runtime
 ExecStart=/opt/oracle-instance-retry/source/.venv/bin/python /opt/oracle-instance-retry/source/telegram_status_bot.py
 Restart=always
 RestartSec=10
@@ -17,3 +18,4 @@ ReadWritePaths=/opt/oracle-instance-retry/runtime
 
 [Install]
 WantedBy=multi-user.target
+
