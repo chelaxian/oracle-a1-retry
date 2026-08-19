@@ -15,6 +15,7 @@ import oci
 import paramiko
 from dotenv import load_dotenv
 import requests
+from retry_status import record_attempt
 
 # Load environment variables from .env file
 load_dotenv('oci.env')
@@ -30,8 +31,17 @@ WAIT_TIME = int(os.getenv("REQUEST_WAIT_TIME_SECS", "0").strip())
 SSH_AUTHORIZED_KEYS_FILE = os.getenv("SSH_AUTHORIZED_KEYS_FILE", "").strip()
 OCI_IMAGE_ID = os.getenv("OCI_IMAGE_ID", None).strip() if os.getenv("OCI_IMAGE_ID") else None
 OCI_COMPUTE_SHAPE = os.getenv("OCI_COMPUTE_SHAPE", ARM_SHAPE).strip()
+OCPUS = float(os.getenv("OCPUS", "2").strip())
+MEMORY_GB = float(os.getenv("MEMORY_GB", "12").strip())
 SECOND_MICRO_INSTANCE = os.getenv("SECOND_MICRO_INSTANCE", 'False').strip().lower() == 'true'
 OCI_SUBNET_ID = os.getenv("OCI_SUBNET_ID", None).strip() if os.getenv("OCI_SUBNET_ID") else None
+OCI_COMPARTMENT_ID = os.getenv("OCI_COMPARTMENT_ID", None).strip() if os.getenv("OCI_COMPARTMENT_ID") else None
+OCI_AVAILABILITY_DOMAIN = os.getenv("OCI_AVAILABILITY_DOMAIN", None).strip() if os.getenv("OCI_AVAILABILITY_DOMAIN") else None
+OCI_BOOT_VOLUME_ID = os.getenv("OCI_BOOT_VOLUME_ID", None).strip() if os.getenv("OCI_BOOT_VOLUME_ID") else None
+PRIVATE_IP = os.getenv("PRIVATE_IP", None).strip() if os.getenv("PRIVATE_IP") else None
+HOSTNAME_LABEL = os.getenv("HOSTNAME_LABEL", None).strip() if os.getenv("HOSTNAME_LABEL") else None
+ASSIGN_PRIVATE_DNS_RECORD = os.getenv("ASSIGN_PRIVATE_DNS_RECORD", "true").strip()
+ASSIGN_IPV6_IP = os.getenv("ASSIGN_IPV6_IP", "false").strip()
 OPERATING_SYSTEM = os.getenv("OPERATING_SYSTEM", "").strip()
 OS_VERSION = os.getenv("OS_VERSION", "").strip()
 ASSIGN_PUBLIC_IP = os.getenv("ASSIGN_PUBLIC_IP", "false").strip()
@@ -40,6 +50,7 @@ NOTIFY_EMAIL = os.getenv("NOTIFY_EMAIL", 'False').strip().lower() == 'true'
 EMAIL = os.getenv("EMAIL", "").strip()
 EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD", "").strip()
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK", "").strip()
+RETRY_STATUS_FILE = Path(os.getenv("RETRY_STATUS_FILE", "retry-status.json")).resolve()
 
 # Read the configuration from oci_config file
 config = configparser.ConfigParser()
@@ -276,21 +287,25 @@ def handle_errors(command, data, log):
         Raises Exception for unexpected errors.
     """
 
-    # Check for temporary errors that can be retried
-    if "code" in data:
-        if (data["code"] in ("TooManyRequests", "Out of host capacity.", 'InternalError')) \
-                or (data["message"] in ("Out of host capacity.", "Bad Gateway")):
-            log.info("Command: %s--\nOutput: %s", command, data)
-            time.sleep(WAIT_TIME)
-            return True
-
-    if "status" in data and data["status"] == 502:
-        log.info("Command: %s~~\nOutput: %s", command, data)
-        time.sleep(WAIT_TIME)
+    # Retry only transient capacity and service errors. Authentication and
+    # configuration failures must stop instead of retrying forever.
+    code = str(data.get("code", "")).lower()
+    message = str(data.get("message", "")).lower()
+    status = data.get("status")
+    retryable = (
+        "capacity" in code or "capacity" in message or
+        code in {"toomanyrequests", "internalerror"} or
+        status in {429, 500, 502, 503, 504}
+    )
+    if retryable:
+        log.info("Retryable OCI error for %s: %s", command, data)
+        time.sleep(max(WAIT_TIME, 60))
         return True
+
     failure_msg = '\n'.join([f'{key}: {value}' for key, value in data.items()])
     notify_on_failure(failure_msg)
-    # Raise an exception for unexpected errors
+    log.error("Non-retryable OCI error for %s: %s", command, data)
+    return False
     raise Exception("Error: %s" % data)
 
 
@@ -375,17 +390,22 @@ def launch_instance():
     Raises:
         Exception: Raises an exception if an unexpected error occurs.
     """
-    # Step 1 - Get TENANCY
+    # Step 1 - Get tenancy and use an explicitly selected compartment when provided.
     user_info = execute_oci_command(iam_client, "get_user", OCI_USER_ID)
     oci_tenancy = user_info.compartment_id
-    logging.info("OCI_TENANCY: %s", oci_tenancy)
+    oci_compartment = OCI_COMPARTMENT_ID or oci_tenancy
+    logging.info("OCI_COMPARTMENT configured: %s", bool(OCI_COMPARTMENT_ID))
 
     # Step 2 - Get AD Name
     availability_domains = execute_oci_command(iam_client,
                                                "list_availability_domains",
                                                compartment_id=oci_tenancy)
-    oci_ad_name = [item.name for item in availability_domains if
-                   any(item.name.endswith(oct_ad) for oct_ad in OCT_FREE_AD.split(","))]
+    oci_ad_name = [OCI_AVAILABILITY_DOMAIN] if OCI_AVAILABILITY_DOMAIN else [
+        item.name for item in availability_domains
+        if any(item.name.endswith(oct_ad) for oct_ad in OCT_FREE_AD.split(","))
+    ]
+    if not oci_ad_name:
+        raise ValueError("No availability domain selected")
     oci_ad_names = itertools.cycle(oci_ad_name)
     logging.info("OCI_AD_NAME: %s", oci_ad_name)
 
@@ -394,16 +414,18 @@ def launch_instance():
     if not oci_subnet_id:
         subnets = execute_oci_command(network_client,
                                       "list_subnets",
-                                      compartment_id=oci_tenancy)
+                                      compartment_id=oci_compartment)
         oci_subnet_id = subnets[0].id
     logging.info("OCI_SUBNET_ID: %s", oci_subnet_id)
 
-    # Step 4 - Get Image ID of Compute Shape
-    if not OCI_IMAGE_ID:
+    # Step 4 - Resolve an image only when a new boot volume is requested.
+    if OCI_BOOT_VOLUME_ID:
+        oci_image_id = None
+    elif not OCI_IMAGE_ID:
         images = execute_oci_command(
             compute_client,
             "list_images",
-            compartment_id=oci_tenancy,
+            compartment_id=oci_compartment,
             shape=OCI_COMPUTE_SHAPE,
         )
         shortened_images = [{key: json.loads(str(image))[key] for key in IMAGE_LIST_KEYS
@@ -417,29 +439,50 @@ def launch_instance():
         oci_image_id = OCI_IMAGE_ID
 
     assign_public_ip = ASSIGN_PUBLIC_IP.lower() in [ "true", "1", "y", "yes" ]
+    assign_private_dns_record = ASSIGN_PRIVATE_DNS_RECORD.lower() in [ "true", "1", "y", "yes" ]
+    assign_ipv6_ip = ASSIGN_IPV6_IP.lower() in [ "true", "1", "y", "yes" ]
 
     boot_volume_size = max(50, int(BOOT_VOLUME_SIZE))
 
     ssh_public_key = read_or_generate_ssh_public_key(SSH_AUTHORIZED_KEYS_FILE)
 
     # Step 5 - Launch Instance if it's not already exist and running
-    instance_exist_flag = check_instance_state_and_write(oci_tenancy, OCI_COMPUTE_SHAPE, tries=1)
+    instance_exist_flag = check_instance_state_and_write(oci_compartment, OCI_COMPUTE_SHAPE, tries=1)
 
     if OCI_COMPUTE_SHAPE == "VM.Standard.A1.Flex":
-        shape_config = oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=2, memory_in_gbs=12)
+        if OCPUS > 2 or MEMORY_GB > 12:
+            raise ValueError("A1 retry allocation exceeds the 2 OCPU / 12 GB Always Free limit")
+        shape_config = oci.core.models.LaunchInstanceShapeConfigDetails(
+            ocpus=OCPUS, memory_in_gbs=MEMORY_GB
+        )
     else:
         shape_config = oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=1, memory_in_gbs=1)
 
     while not instance_exist_flag:
         try:
+            record_attempt(RETRY_STATUS_FILE, outcome="attempting", increment_attempt=True)
+            source_details = (
+                oci.core.models.InstanceSourceViaBootVolumeDetails(
+                    source_type="bootVolume", boot_volume_id=OCI_BOOT_VOLUME_ID
+                )
+                if OCI_BOOT_VOLUME_ID else
+                oci.core.models.InstanceSourceViaImageDetails(
+                    source_type="image",
+                    image_id=oci_image_id,
+                    boot_volume_size_in_gbs=boot_volume_size,
+                )
+            )
             launch_instance_response = compute_client.launch_instance(
                 launch_instance_details=oci.core.models.LaunchInstanceDetails(
                     availability_domain=next(oci_ad_names),
                     compartment_id=oci_tenancy,
                     create_vnic_details=oci.core.models.CreateVnicDetails(
                         assign_public_ip=assign_public_ip,
-                        assign_private_dns_record=True,
+                        assign_private_dns_record=assign_private_dns_record,
+                        assign_ipv6_ip=assign_ipv6_ip,
                         display_name=DISPLAY_NAME,
+                        private_ip=PRIVATE_IP,
+                        hostname_label=HOSTNAME_LABEL,
                         subnet_id=oci_subnet_id,
                     ),
                     display_name=DISPLAY_NAME,
@@ -451,22 +494,30 @@ def launch_instance():
                         are_legacy_imds_endpoints_disabled=False
                     ),
                     shape_config=shape_config,
-                    source_details=oci.core.models.InstanceSourceViaImageDetails(
-                        source_type="image",
-                        image_id=oci_image_id,
-                        boot_volume_size_in_gbs=boot_volume_size,
-                    ),
+                    source_details=source_details,
                     metadata={
                         "ssh_authorized_keys": ssh_public_key},
                 )
             )
             if launch_instance_response.status == 200:
+                record_attempt(
+                    RETRY_STATUS_FILE,
+                    outcome="success",
+                    message="OCI accepted the instance launch request.",
+                    increment_success=True,
+                )
                 logging_step5.info(
                     "Command: launch_instance\nOutput: %s", launch_instance_response
                 )
                 instance_exist_flag = check_instance_state_and_write(oci_tenancy, OCI_COMPUTE_SHAPE)
 
         except oci.exceptions.ServiceError as srv_err:
+            record_attempt(
+                RETRY_STATUS_FILE,
+                outcome="failure",
+                message=f"{srv_err.code}: {srv_err.message}",
+                increment_failure=True,
+            )
             if srv_err.code == "LimitExceeded":                
                 logging_step5.info("Encoundered LimitExceeded Error checking if instance is created" \
                                    "code :%s, message: %s, status: %s", srv_err.code, srv_err.message, srv_err.status)                
@@ -480,7 +531,8 @@ def launch_instance():
                 "code": srv_err.code,
                 "message": srv_err.message,
             }
-            handle_errors("launch_instance", data, logging_step5)
+            if not handle_errors("launch_instance", data, logging_step5):
+                raise
 
 
 if __name__ == "__main__":

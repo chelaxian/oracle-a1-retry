@@ -121,6 +121,17 @@ celerybeat.pid
 
 # Environments
 .env
+oci_config
+oci_api_private_key.pem
+deploy.env
+.deploy/
+runtime/
+*.pem
+*.tok
+*.har
+TG_TOKEN.txt
+Fingerprint.txt
+retry-status.json
 .venv
 env/
 venv/

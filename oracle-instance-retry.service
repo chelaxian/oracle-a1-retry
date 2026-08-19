@@ -1,0 +1,19 @@
+[Unit]
+Description=OCI A1 boot-volume recovery retry
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/oracle-instance-retry/runtime
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/oracle-instance-retry/source/.venv/bin/python /opt/oracle-instance-retry/source/main.py
+Restart=on-failure
+RestartSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/oracle-instance-retry/runtime
+
+[Install]
+WantedBy=multi-user.target
