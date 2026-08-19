@@ -14,7 +14,8 @@
 - один Telegram-бот на всех: `/status`, `/status uk`, `/status it`, `/status fr`, `/status uae`, `/status all`;
 - HTML-форматирование ответа бота (жирный, код, счётчик дней работы);
 - ежедневная сводка по всем странам в Telegram в 9:00 (Europe/Istanbul);
-- отсутствующие страны (ещё не развёрнутые) бот просто пропускает, не падая.
+- уже развёрнуты все 4 страны: UK, IT, FR, UAE — все под одним общим Telegram-ботом;
+- на будущие новые страны бот не упадёт: отсутствующий runtime-каталог он просто пропускает.
 
 ## Архитектура на сервере
 
@@ -37,8 +38,8 @@
     │   └── retry-status.json       # создаётся автоматически
     ├── it/
     │   └── ...та же структура...
-    ├── fr/                         # появится, когда будет развёрнута
-    └── uae/                        # появится, когда будет развёрнута
+    ├── fr/                         # той же структуры
+    └── uae/                        # той же структуры
 ```
 
 Каждая страна = отдельный экземпляр systemd-юнита `oracle-instance-retry@<country>.service`, использующий общий шаблон `oracle-instance-retry@.service`. Бот работает одним процессом `oracle-instance-telegram.service`, сканирует `runtime/*/retry-status.json` и подставляет только то, что реально развёрнуто.
@@ -152,7 +153,8 @@ sudo systemctl restart oracle-instance-telegram.service
 | `/status` или `/status all` | Сводка по всем развёрнутым странам. |
 | `/status uk` | Статус только по UK. |
 | `/status it` | Статус только по IT. |
-| `/status fr` / `/status uae` | Появятся, когда страна будет развёрнута; до этого бот вежливо сообщит, что скрипт ещё не развёрнут. |
+| `/status fr` | Статус только по FR (Marseille). |
+| `/status uae` | Статус только по UAE (Dubai). |
 
 Каждый блок статуса показывает: исход (успех/ошибка/в процессе), сколько дней воркер уже выполняется, число запросов, успехов, ошибок, время последнего обновления и текст последнего ответа Oracle.
 
@@ -191,4 +193,6 @@ prepare_deployment.py                сборка .deploy-<country> из HAR и 
 oracle-instance-retry@.service       systemd template: один юнит на страну
 oracle-instance-telegram.service     systemd unit для Telegram-бота
 ```
+
+
 
