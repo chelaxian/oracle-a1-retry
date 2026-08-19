@@ -18,6 +18,16 @@ def _default() -> dict:
         "updatedAt": None,
         "firstAttemptAt": None,
         "errorCounts": {},
+        "waitState": None,
+    }
+
+
+def _default_wait_state(default_wait: int) -> dict:
+    return {
+        "waitSecs": default_wait,
+        "lastStableWaitSecs": default_wait,
+        "cleanStreak": 0,
+        "safeMinWaitSecs": None,
     }
 
 
@@ -27,9 +37,17 @@ def load_status(path: Path) -> dict:
         merged = {**_default(), **value}
         if not isinstance(merged.get("errorCounts"), dict):
             merged["errorCounts"] = {}
+        if not isinstance(merged.get("waitState"), dict):
+            merged["waitState"] = None
         return merged
     except (FileNotFoundError, json.JSONDecodeError):
         return _default()
+
+
+def _atomic_write(path: Path, data: dict) -> None:
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
 
 
 def _safe_message(message: str) -> str:
@@ -63,7 +81,91 @@ def record_attempt(
     if message:
         data["lastMessage"] = _safe_message(message)
     data["updatedAt"] = datetime.now(timezone.utc).isoformat()
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    _atomic_write(path, data)
+
+
+def ensure_wait_state(path: Path, default_wait: int) -> None:
+    """Create the adaptive-wait state with defaults if it does not exist yet.
+
+    Never overwrites an existing state, so previously learned values
+    (including the measured safe-minimum floor) survive process restarts.
+    """
+    data = load_status(path)
+    if not isinstance(data.get("waitState"), dict):
+        data["waitState"] = _default_wait_state(default_wait)
+        _atomic_write(path, data)
+
+
+def get_wait_secs(path: Path, default_wait: int) -> int:
+    data = load_status(path)
+    wait_state = data.get("waitState")
+    if not isinstance(wait_state, dict):
+        return default_wait
+    return int(wait_state.get("waitSecs", default_wait))
+
+
+def adjust_wait_after_error(path: Path, error_code: str, default_wait: int) -> int:
+    """Adaptively tune the polling interval based on the latest OCI error code.
+
+    Rules:
+      - On "TooManyRequests": the interval grows by 1 second. If this happened
+        while probing a lower interval (i.e. the interval was just decreased
+        after 3 clean responses), the previous, proven-safe interval is fixed
+        forever as the measured safe minimum and the interval never drops
+        below it again.
+      - On any other retryable error (e.g. "InternalError: Out of host
+        capacity") with 3 consecutive occurrences at the same interval and no
+        TooManyRequests in between, the interval is nudged down by 1 second
+        (but never below the measured safe minimum, if one is known).
+    """
+    data = load_status(path)
+    wait_state = data.get("waitState")
+    if not isinstance(wait_state, dict):
+        wait_state = _default_wait_state(default_wait)
+
+    code = (error_code or "").lower()
+    is_rate_limited = "toomanyrequests" in code
+
+    if is_rate_limited:
+        if wait_state["waitSecs"] < wait_state["lastStableWaitSecs"]:
+            floor_candidate = wait_state["lastStableWaitSecs"]
+            current_floor = wait_state.get("safeMinWaitSecs")
+            if current_floor is None or floor_candidate > current_floor:
+                wait_state["safeMinWaitSecs"] = floor_candidate
+        wait_state["waitSecs"] = wait_state["waitSecs"] + 1
+        floor = wait_state.get("safeMinWaitSecs")
+        if floor is not None and wait_state["waitSecs"] < floor:
+            wait_state["waitSecs"] = floor
+        wait_state["lastStableWaitSecs"] = wait_state["waitSecs"]
+        wait_state["cleanStreak"] = 0
+    else:
+        wait_state["cleanStreak"] = wait_state.get("cleanStreak", 0) + 1
+        if wait_state["cleanStreak"] >= 3:
+            candidate = wait_state["waitSecs"] - 1
+            floor = wait_state.get("safeMinWaitSecs")
+            if candidate >= 1 and (floor is None or candidate >= floor):
+                wait_state["lastStableWaitSecs"] = wait_state["waitSecs"]
+                wait_state["waitSecs"] = candidate
+            wait_state["cleanStreak"] = 0
+
+    data["waitState"] = wait_state
+    _atomic_write(path, data)
+    return wait_state["waitSecs"]
+
+
+def reset_wait_state(path: Path, default_wait: int) -> int:
+    """Reset the adaptive interval back to the default.
+
+    The learned safe-minimum floor (if any) is preserved across resets and
+    restarts, and the interval never resets below it.
+    """
+    data = load_status(path)
+    existing = data.get("waitState")
+    floor = existing.get("safeMinWaitSecs") if isinstance(existing, dict) else None
+    new_wait = default_wait if floor is None else max(default_wait, floor)
+    wait_state = _default_wait_state(new_wait)
+    wait_state["safeMinWaitSecs"] = floor
+    data["waitState"] = wait_state
+    _atomic_write(path, data)
+    return new_wait
 

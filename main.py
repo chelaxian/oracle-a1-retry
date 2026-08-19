@@ -15,7 +15,11 @@ import oci
 import paramiko
 from dotenv import load_dotenv
 import requests
-from retry_status import record_attempt
+from retry_status import (
+    adjust_wait_after_error,
+    ensure_wait_state,
+    record_attempt,
+)
 
 # Load environment variables from .env file
 load_dotenv('oci.env')
@@ -51,6 +55,11 @@ EMAIL = os.getenv("EMAIL", "").strip()
 EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD", "").strip()
 DISCORD_WEBHOOK = os.getenv("DISCORD_WEBHOOK", "").strip()
 RETRY_STATUS_FILE = Path(os.getenv("RETRY_STATUS_FILE", "retry-status.json")).resolve()
+
+# Initialize (or reuse) the adaptive polling-interval state. Starts at
+# REQUEST_WAIT_TIME_SECS and is auto-tuned up/down at runtime based on the
+# mix of TooManyRequests vs other retryable OCI errors (see handle_errors).
+ensure_wait_state(RETRY_STATUS_FILE, WAIT_TIME)
 
 # Read the configuration from oci_config file
 config = configparser.ConfigParser()
@@ -299,7 +308,9 @@ def handle_errors(command, data, log):
     )
     if retryable:
         log.info("Retryable OCI error for %s: %s", command, data)
-        time.sleep(max(WAIT_TIME, 60))
+        new_wait = adjust_wait_after_error(RETRY_STATUS_FILE, str(data.get("code", "")), WAIT_TIME)
+        log.info("Adaptive poll interval is now %s seconds", new_wait)
+        time.sleep(new_wait)
         return True
 
     failure_msg = '\n'.join([f'{key}: {value}' for key, value in data.items()])

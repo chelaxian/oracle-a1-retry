@@ -2,21 +2,31 @@
 
 Countries are auto-discovered from RUNTIME_ROOT/<country>/retry-status.json.
 Missing countries (not deployed yet) are skipped without raising errors.
+
+Also exposes /restart and /reset to control the adaptive polling interval
+used by each country's retry worker (see retry_status.py):
+  /restart <country|all> - restarts the systemd retry service(s), which
+      resets the adaptive interval back to the default (60s, or the learned
+      safe-minimum floor if higher) and lets it re-tune from there.
+  /reset <country|all>   - resets the adaptive interval back to default
+      WITHOUT restarting the service; takes effect on the worker's next
+      retryable-error cycle.
 """
 
 from __future__ import annotations
 
 import html
 import os
+import subprocess
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
 from dotenv import load_dotenv
 
-from retry_status import load_status
+from retry_status import load_status, reset_wait_state
 
 RUNTIME_ROOT = Path(os.getenv("RUNTIME_ROOT", "/opt/oracle-instance-retry/runtime")).resolve()
 load_dotenv(RUNTIME_ROOT / "telegram.env")
@@ -25,6 +35,10 @@ ALLOWED_CHAT_IDS = {
     value.strip() for value in os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "").split(",") if value.strip()
 }
 DAILY_SUMMARY_HOUR_UTC = int(os.getenv("DAILY_SUMMARY_HOUR_UTC", "6").strip() or "6")
+DEFAULT_WAIT_SECS = int(os.getenv("REQUEST_WAIT_TIME_SECS", "60").strip() or "60")
+RETRY_SERVICE_TEMPLATE = os.getenv("RETRY_SERVICE_TEMPLATE", "oracle-instance-retry@{country}.service")
+
+MSK = timezone(timedelta(hours=3))
 
 KNOWN_COUNTRY_ORDER = ["uk", "it", "fr", "uae"]
 
@@ -64,6 +78,19 @@ def discover_countries() -> list[str]:
     return ordered
 
 
+def _to_msk(iso_value: str | None) -> str:
+    if not iso_value:
+        return "\u043D\u0438\u043A\u043E\u0433\u0434\u0430"
+    try:
+        dt = datetime.fromisoformat(iso_value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt_msk = dt.astimezone(MSK)
+        return dt_msk.strftime("%Y-%m-%d %H:%M:%S \u041C\u0421\u041A")
+    except ValueError:
+        return html.escape(iso_value)
+
+
 def _days_running(status: dict) -> str:
     started = status.get("firstAttemptAt")
     if not started:
@@ -94,15 +121,28 @@ def _error_counts_block(status: dict) -> str:
     return f"\U0001F4CB \u041E\u0448\u0438\u0431\u043A\u0438 \u043F\u043E \u0442\u0438\u043F\u0430\u043C:\n{lines}\n"
 
 
+def _wait_state_block(status: dict) -> str:
+    wait_state = status.get("waitState")
+    if not isinstance(wait_state, dict):
+        return ""
+    current = wait_state.get("waitSecs")
+    safe_min = wait_state.get("safeMinWaitSecs")
+    line = f"\u2699\uFE0F \u0418\u043D\u0442\u0435\u0440\u0432\u0430\u043B \u043E\u043F\u0440\u043E\u0441\u0430: <b>{current} \u0441\u0435\u043A</b>"
+    if safe_min is not None:
+        line += f" (\u0431\u0435\u0437\u043E\u043F\u0430\u0441\u043D\u044B\u0439 \u043C\u0438\u043D\u0438\u043C\u0443\u043C: <b>{safe_min} \u0441\u0435\u043A</b>)"
+    return line + "\n"
+
+
 def _country_block(country: str) -> str:
     status_file = RUNTIME_ROOT / country / "retry-status.json"
     status = load_status(status_file)
     label = COUNTRY_LABELS.get(country, country.upper())
     icon = OUTCOME_ICONS.get(status["lastOutcome"], "\u2753")
-    updated = status["updatedAt"] or "\u043D\u0438\u043A\u043E\u0433\u0434\u0430"
+    updated = _to_msk(status["updatedAt"])
     last_message = html.escape((status["lastMessage"] or "")[:500])
     days = _days_running(status)
     error_counts = _error_counts_block(status)
+    wait_block = _wait_state_block(status)
     return (
         f"<b>{label}</b>\n"
         f"{icon} \u0421\u0442\u0430\u0442\u0443\u0441: <code>{html.escape(status['lastOutcome'])}</code>\n"
@@ -110,8 +150,9 @@ def _country_block(country: str) -> str:
         f"\U0001F501 \u0417\u0430\u043F\u0440\u043E\u0441\u043E\u0432: <b>{status['attempts']}</b>\n"
         f"\u2705 \u0423\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['successes']}</b>\n"
         f"\u274C \u041D\u0435\u0443\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['failures']}</b>\n"
+        f"{wait_block}"
         f"{error_counts}"
-        f"\U0001F553 \u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E (UTC): <code>{updated}</code>\n"
+        f"\U0001F553 \u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E (\u041C\u0421\u041A): <code>{updated}</code>\n"
         f"\U0001F4AC \u041F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043E\u0442\u0432\u0435\u0442:\n"
         f"<pre>{last_message}</pre>"
     )
@@ -139,6 +180,69 @@ def format_status(requested: str) -> str:
     header = "\U0001F4CA <b>OCI A1 retry status</b>"
     sep = "\n" + ("\u2015" * 20) + "\n"
     return header + sep + _country_block(requested)
+
+
+def _resolve_targets(arg: str) -> tuple[list[str], str | None]:
+    """Resolve a /restart or /reset argument to a list of country codes.
+
+    Returns (countries, error_message). error_message is set (and countries
+    is empty) when the argument does not match any known/deployed country.
+    """
+    countries = discover_countries()
+    arg = arg.lower().strip()
+    if arg in ("", "all"):
+        return countries, None
+    if arg in countries:
+        return [arg], None
+    available = ", ".join(f"<code>{c}</code>" for c in countries) or "\u043D\u0435\u0442 \u0440\u0430\u0437\u0432\u0451\u0440\u043D\u0443\u0442\u044B\u0445 \u0441\u043A\u0440\u0438\u043F\u0442\u043E\u0432"
+    return [], (
+        f"\u26A0\uFE0F \u0421\u043A\u0440\u0438\u043F\u0442 <code>{html.escape(arg)}</code> \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u0438\u043B\u0438 \u0435\u0449\u0451 \u043D\u0435 \u0440\u0430\u0437\u0432\u0451\u0440\u043D\u0443\u0442.\n"
+        f"\u0414\u043E\u0441\u0442\u0443\u043F\u043D\u044B: {available}"
+    )
+
+
+def handle_reset(arg: str) -> str:
+    countries, error = _resolve_targets(arg)
+    if error:
+        return error
+    lines = []
+    for country in countries:
+        status_file = RUNTIME_ROOT / country / "retry-status.json"
+        new_wait = reset_wait_state(status_file, DEFAULT_WAIT_SECS)
+        label = COUNTRY_LABELS.get(country, country.upper())
+        lines.append(f"{label}: \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B \u0441\u0431\u0440\u043E\u0448\u0435\u043D \u0434\u043E <b>{new_wait} \u0441\u0435\u043A</b>")
+    header = "\U0001F504 <b>\u0421\u0431\u0440\u043E\u0441 \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B\u0430 \u043E\u043F\u0440\u043E\u0441\u0430</b>\n\n"
+    return header + "\n".join(lines)
+
+
+def handle_restart(arg: str) -> str:
+    countries, error = _resolve_targets(arg)
+    if error:
+        return error
+    lines = []
+    for country in countries:
+        status_file = RUNTIME_ROOT / country / "retry-status.json"
+        # Reset the adaptive interval up front so the worker starts clean
+        # even before the freshly-restarted process re-reads the file.
+        new_wait = reset_wait_state(status_file, DEFAULT_WAIT_SECS)
+        service_name = RETRY_SERVICE_TEMPLATE.format(country=country)
+        label = COUNTRY_LABELS.get(country, country.upper())
+        try:
+            result = subprocess.run(
+                ["systemctl", "restart", service_name],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if result.returncode == 0:
+                lines.append(
+                    f"{label}: \u2705 \u0441\u0435\u0440\u0432\u0438\u0441 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0449\u0435\u043D, \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B \u0441\u0431\u0440\u043E\u0448\u0435\u043D \u0434\u043E <b>{new_wait} \u0441\u0435\u043A</b>"
+                )
+            else:
+                err = html.escape((result.stderr or result.stdout or "unknown error")[:300])
+                lines.append(f"{label}: \u274C \u043E\u0448\u0438\u0431\u043A\u0430 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u0430: <code>{err}</code>")
+        except (subprocess.SubprocessError, OSError) as exc:
+            lines.append(f"{label}: \u274C \u043E\u0448\u0438\u0431\u043A\u0430 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A\u0430: <code>{html.escape(str(exc))}</code>")
+    header = "\U0001F501 <b>\u041F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0441\u043A \u0441\u0435\u0440\u0432\u0438\u0441\u0430(\u043E\u0432)</b>\n\n"
+    return header + "\n".join(lines)
 
 
 def _daily_summary_loop(base_url: str) -> None:
@@ -198,16 +302,24 @@ def main() -> None:
                         parts = text.split(maxsplit=1)
                         arg = parts[1].strip() if len(parts) > 1 else "all"
                         send_message(base_url, chat_id, format_status(arg))
+                elif text.startswith("/restart"):
+                    if str(chat_id) not in ALLOWED_CHAT_IDS:
+                        send_message(base_url, chat_id, "\u26D4 Access denied. Send /id, then add that ID to TELEGRAM_ALLOWED_CHAT_IDS.")
+                    else:
+                        parts = text.split(maxsplit=1)
+                        arg = parts[1].strip() if len(parts) > 1 else "all"
+                        send_message(base_url, chat_id, handle_restart(arg))
+                elif text.startswith("/reset"):
+                    if str(chat_id) not in ALLOWED_CHAT_IDS:
+                        send_message(base_url, chat_id, "\u26D4 Access denied. Send /id, then add that ID to TELEGRAM_ALLOWED_CHAT_IDS.")
+                    else:
+                        parts = text.split(maxsplit=1)
+                        arg = parts[1].strip() if len(parts) > 1 else "all"
+                        send_message(base_url, chat_id, handle_reset(arg))
         except requests.RequestException:
             time.sleep(10)
 
 
 if __name__ == "__main__":
     main()
-
-
-
-
-
-
 
