@@ -82,6 +82,18 @@ def _days_running(status: dict) -> str:
     return f"{days} \u0434\u043D"
 
 
+def _error_counts_block(status: dict) -> str:
+    counts = status.get("errorCounts") or {}
+    if not counts:
+        return ""
+    ordered = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+    lines = "\n".join(
+        f"  \u2022 <code>{html.escape(code)}</code>: <b>{count}</b>"
+        for code, count in ordered
+    )
+    return f"\U0001F4CB \u041E\u0448\u0438\u0431\u043A\u0438 \u043F\u043E \u0442\u0438\u043F\u0430\u043C:\n{lines}\n"
+
+
 def _country_block(country: str) -> str:
     status_file = RUNTIME_ROOT / country / "retry-status.json"
     status = load_status(status_file)
@@ -90,6 +102,7 @@ def _country_block(country: str) -> str:
     updated = status["updatedAt"] or "\u043D\u0438\u043A\u043E\u0433\u0434\u0430"
     last_message = html.escape((status["lastMessage"] or "")[:500])
     days = _days_running(status)
+    error_counts = _error_counts_block(status)
     return (
         f"<b>{label}</b>\n"
         f"{icon} \u0421\u0442\u0430\u0442\u0443\u0441: <code>{html.escape(status['lastOutcome'])}</code>\n"
@@ -97,6 +110,7 @@ def _country_block(country: str) -> str:
         f"\U0001F501 \u0417\u0430\u043F\u0440\u043E\u0441\u043E\u0432: <b>{status['attempts']}</b>\n"
         f"\u2705 \u0423\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['successes']}</b>\n"
         f"\u274C \u041D\u0435\u0443\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['failures']}</b>\n"
+        f"{error_counts}"
         f"\U0001F553 \u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E (UTC): <code>{updated}</code>\n"
         f"\U0001F4AC \u041F\u043E\u0441\u043B\u0435\u0434\u043D\u0438\u0439 \u043E\u0442\u0432\u0435\u0442:\n"
         f"<pre>{last_message}</pre>"
@@ -190,6 +204,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
 
 
 

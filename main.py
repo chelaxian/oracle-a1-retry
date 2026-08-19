@@ -517,6 +517,7 @@ def launch_instance():
                 outcome="failure",
                 message=f"{srv_err.code}: {srv_err.message}",
                 increment_failure=True,
+                error_code=srv_err.code or "Unknown",
             )
             if srv_err.code == "LimitExceeded":                
                 logging_step5.info("Encoundered LimitExceeded Error checking if instance is created" \
@@ -544,3 +545,5 @@ if __name__ == "__main__":
         error_message = f"😱 Oops! Something went wrong with the OCI Instance Creation Script:\n{str(e)}"
         send_discord_message(error_message)
         raise
+
+

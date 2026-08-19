@@ -17,13 +17,17 @@ def _default() -> dict:
         "lastMessage": "No OCI launch request has been made yet.",
         "updatedAt": None,
         "firstAttemptAt": None,
+        "errorCounts": {},
     }
 
 
 def load_status(path: Path) -> dict:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-        return {**_default(), **value}
+        merged = {**_default(), **value}
+        if not isinstance(merged.get("errorCounts"), dict):
+            merged["errorCounts"] = {}
+        return merged
     except (FileNotFoundError, json.JSONDecodeError):
         return _default()
 
@@ -41,6 +45,7 @@ def record_attempt(
     increment_attempt: bool = False,
     increment_success: bool = False,
     increment_failure: bool = False,
+    error_code: str | None = None,
 ) -> None:
     data = load_status(path)
     if increment_attempt:
@@ -51,6 +56,9 @@ def record_attempt(
         data["successes"] += 1
     if increment_failure:
         data["failures"] += 1
+    if error_code:
+        counts = data.setdefault("errorCounts", {})
+        counts[error_code] = counts.get(error_code, 0) + 1
     data["lastOutcome"] = outcome
     if message:
         data["lastMessage"] = _safe_message(message)
@@ -58,3 +66,4 @@ def record_attempt(
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     temporary.replace(path)
+
