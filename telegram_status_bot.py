@@ -5,12 +5,11 @@ Missing countries (not deployed yet) are skipped without raising errors.
 
 Also exposes /restart and /reset to control the adaptive polling interval
 used by each country's retry worker (see retry_status.py):
-  /restart <country|all> - restarts the systemd retry service(s), which
-      resets the adaptive interval back to the default (60s, or the learned
-      safe-minimum floor if higher) and lets it re-tune from there.
-  /reset <country|all>   - resets the adaptive interval back to default
-      WITHOUT restarting the service; takes effect on the worker's next
-      retryable-error cycle.
+  /restart <country|all> - restarts only the systemd retry service(s),
+      preserving the learned adaptive interval and safe-minimum floor.
+  /reset <country|all>   - clears the learned interval and safe-minimum floor
+      back to the default WITHOUT restarting the service; takes effect on the
+      worker's next retryable-error cycle.
 """
 
 from __future__ import annotations
@@ -210,8 +209,8 @@ def handle_reset(arg: str) -> str:
         status_file = RUNTIME_ROOT / country / "retry-status.json"
         new_wait = reset_wait_state(status_file, DEFAULT_WAIT_SECS)
         label = COUNTRY_LABELS.get(country, country.upper())
-        lines.append(f"{label}: \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B \u0441\u0431\u0440\u043E\u0448\u0435\u043D \u0434\u043E <b>{new_wait} \u0441\u0435\u043A</b>")
-    header = "\U0001F504 <b>\u0421\u0431\u0440\u043E\u0441 \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B\u0430 \u043E\u043F\u0440\u043E\u0441\u0430</b>\n\n"
+        lines.append(f"{label}: \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B \u0438 safe-minimum \u0441\u0431\u0440\u043E\u0448\u0435\u043D\u044B \u0434\u043E <b>{new_wait} \u0441\u0435\u043A</b>")
+    header = "\U0001F504 <b>\u041F\u043E\u043B\u043D\u044B\u0439 \u0441\u0431\u0440\u043E\u0441 \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B\u0430 \u043E\u043F\u0440\u043E\u0441\u0430</b>\n\n"
     return header + "\n".join(lines)
 
 
@@ -221,10 +220,6 @@ def handle_restart(arg: str) -> str:
         return error
     lines = []
     for country in countries:
-        status_file = RUNTIME_ROOT / country / "retry-status.json"
-        # Reset the adaptive interval up front so the worker starts clean
-        # even before the freshly-restarted process re-reads the file.
-        new_wait = reset_wait_state(status_file, DEFAULT_WAIT_SECS)
         service_name = RETRY_SERVICE_TEMPLATE.format(country=country)
         label = COUNTRY_LABELS.get(country, country.upper())
         try:
@@ -234,7 +229,7 @@ def handle_restart(arg: str) -> str:
             )
             if result.returncode == 0:
                 lines.append(
-                    f"{label}: \u2705 \u0441\u0435\u0440\u0432\u0438\u0441 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0449\u0435\u043D, \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B \u0441\u0431\u0440\u043E\u0448\u0435\u043D \u0434\u043E <b>{new_wait} \u0441\u0435\u043A</b>"
+                    f"{label}: \u2705 \u0441\u0435\u0440\u0432\u0438\u0441 \u043F\u0435\u0440\u0435\u0437\u0430\u043F\u0443\u0449\u0435\u043D, \u0440\u0430\u0441\u0447\u0451\u0442\u043D\u044B\u0439 \u0438\u043D\u0442\u0435\u0440\u0432\u0430\u043B \u0441\u043E\u0445\u0440\u0430\u043D\u0451\u043D"
                 )
             else:
                 err = html.escape((result.stderr or result.stdout or "unknown error")[:300])
@@ -322,4 +317,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

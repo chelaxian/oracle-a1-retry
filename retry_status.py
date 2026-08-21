@@ -154,18 +154,12 @@ def adjust_wait_after_error(path: Path, error_code: str, default_wait: int) -> i
 
 
 def reset_wait_state(path: Path, default_wait: int) -> int:
-    """Reset the adaptive interval back to the default.
+    """Forget adaptive tuning and reset it to the configured default.
 
-    The learned safe-minimum floor (if any) is preserved across resets and
-    restarts, and the interval never resets below it.
+    This is intentionally a full reset: the measured safe-minimum floor is
+    cleared as well, so the worker can re-measure it from the default value.
     """
     data = load_status(path)
-    existing = data.get("waitState")
-    floor = existing.get("safeMinWaitSecs") if isinstance(existing, dict) else None
-    new_wait = default_wait if floor is None else max(default_wait, floor)
-    wait_state = _default_wait_state(new_wait)
-    wait_state["safeMinWaitSecs"] = floor
-    data["waitState"] = wait_state
+    data["waitState"] = _default_wait_state(default_wait)
     _atomic_write(path, data)
-    return new_wait
-
+    return default_wait
