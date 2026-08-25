@@ -19,6 +19,7 @@ def _default() -> dict:
         "firstAttemptAt": None,
         "errorCounts": {},
         "waitState": None,
+        "armInstance": None,
     }
 
 
@@ -163,3 +164,47 @@ def reset_wait_state(path: Path, default_wait: int) -> int:
     data["waitState"] = _default_wait_state(default_wait)
     _atomic_write(path, data)
     return default_wait
+
+
+def mark_arm_instance(path: Path, instance) -> None:
+    """Persist a detected A1 instance so the Telegram bot can alert once."""
+    data = load_status(path)
+    existing = data.get("armInstance")
+    instance_id = getattr(instance, "id", None)
+    if isinstance(existing, dict) and existing.get("id") == instance_id:
+        return
+    data["armInstance"] = {
+        "id": instance_id,
+        "displayName": _safe_message(str(getattr(instance, "display_name", "A1 instance"))),
+        "lifecycleState": str(getattr(instance, "lifecycle_state", "UNKNOWN")),
+        "detectedAt": datetime.now(timezone.utc).isoformat(),
+        "notifiedAt": None,
+    }
+    data["lastOutcome"] = "success"
+    data["lastMessage"] = "OCI A1 instance detected."
+    data["updatedAt"] = datetime.now(timezone.utc).isoformat()
+    data["successes"] += 1
+    _atomic_write(path, data)
+
+
+def pending_arm_notification(path: Path) -> dict | None:
+    """Return a redacted pending A1 notification, if one exists."""
+    arm = load_status(path).get("armInstance")
+    if not isinstance(arm, dict) or arm.get("notifiedAt") or not arm.get("id"):
+        return None
+    return {
+        "id": arm["id"],
+        "displayName": arm.get("displayName") or "A1 instance",
+        "lifecycleState": arm.get("lifecycleState") or "UNKNOWN",
+        "detectedAt": arm.get("detectedAt"),
+    }
+
+
+def mark_arm_notification_sent(path: Path, instance_id: str) -> None:
+    """Mark a successful Telegram delivery for a particular A1 instance."""
+    data = load_status(path)
+    arm = data.get("armInstance")
+    if isinstance(arm, dict) and arm.get("id") == instance_id:
+        arm["notifiedAt"] = datetime.now(timezone.utc).isoformat()
+        data["armInstance"] = arm
+        _atomic_write(path, data)

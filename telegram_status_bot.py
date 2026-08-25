@@ -26,7 +26,12 @@ import requests
 from dotenv import load_dotenv
 
 from oci_inventory import get_instance_inventory
-from retry_status import load_status, reset_wait_state
+from retry_status import (
+    load_status,
+    mark_arm_notification_sent,
+    pending_arm_notification,
+    reset_wait_state,
+)
 
 RUNTIME_ROOT = Path(os.getenv("RUNTIME_ROOT", "/opt/oracle-instance-retry/runtime")).resolve()
 load_dotenv(RUNTIME_ROOT / "telegram.env")
@@ -55,6 +60,7 @@ OUTCOME_ICONS = {
     "attempting": "\u23F3",
     "not_started": "\u26AA",
 }
+NOTIFICATION_LOCK = threading.Lock()
 
 
 def send_message(base_url: str, chat_id: int, text: str) -> None:
@@ -150,6 +156,15 @@ def _instance_inventory_block(country: str) -> str:
     )
 
 
+def _detected_arm_block(status: dict) -> str:
+    arm = status.get("armInstance")
+    if not isinstance(arm, dict):
+        return ""
+    name = html.escape(str(arm.get("displayName") or "A1 instance"))
+    state = html.escape(str(arm.get("lifecycleState") or "UNKNOWN"))
+    return f"\U0001F680 <b>A1 \u043e\u0431\u043d\u0430\u0440\u0443\u0436\u0435\u043d\u0430:</b> <code>{name}</code> \u00b7 <code>{state}</code>\n"
+
+
 def _country_block(country: str) -> str:
     status_file = RUNTIME_ROOT / country / "retry-status.json"
     status = load_status(status_file)
@@ -169,6 +184,7 @@ def _country_block(country: str) -> str:
         f"\u2705 \u0423\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['successes']}</b>\n"
         f"\u274C \u041D\u0435\u0443\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['failures']}</b>\n"
         f"{inventory_block}"
+        f"{detected_arm_block}"
         f"{wait_block}"
         f"{error_counts}"
         f"\U0001F553 \u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E (\u041C\u0421\u041A): <code>{updated}</code>\n"
@@ -260,6 +276,44 @@ def handle_restart(arg: str) -> str:
     return header + "\n".join(lines)
 
 
+def send_pending_arm_notifications(base_url: str) -> None:
+    """Deliver one alert per detected A1 instance to the allowlisted chats."""
+    if not ALLOWED_CHAT_IDS:
+        return
+    with NOTIFICATION_LOCK:
+        for country in discover_countries():
+            status_file = RUNTIME_ROOT / country / "retry-status.json"
+            arm = pending_arm_notification(status_file)
+            if not arm:
+                continue
+            label = COUNTRY_LABELS.get(country, country.upper())
+            message = (
+                "\U0001F680 <b>OCI A1 \u0412\u041c \u043e\u0431\u043d\u0430\u0440\u0443\u0436\u0435\u043d\u0430</b>\n\n"
+                f"<b>{label}</b>\n"
+                f"\U0001F4BB \u0418\u043c\u044f: <code>{html.escape(str(arm['displayName']))}</code>\n"
+                f"\U0001F7E2 \u0421\u0442\u0430\u0442\u0443\u0441: <code>{html.escape(str(arm['lifecycleState']))}</code>\n"
+                "\n\u0420\u0435\u0442\u0440\u0430\u0438 \u0434\u043b\u044f \u044d\u0442\u043e\u0439 \u0441\u0442\u0440\u0430\u043d\u044b \u043e\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u044b."
+            )
+            delivered = False
+            for chat_id in ALLOWED_CHAT_IDS:
+                try:
+                    send_message(base_url, int(chat_id), message)
+                    delivered = True
+                except (requests.RequestException, ValueError):
+                    pass
+            if delivered:
+                mark_arm_notification_sent(status_file, arm["id"])
+
+
+def _arm_notification_loop(base_url: str) -> None:
+    while True:
+        try:
+            send_pending_arm_notifications(base_url)
+        except Exception:
+            pass
+        time.sleep(30)
+
+
 def _daily_summary_loop(base_url: str) -> None:
     last_sent_date = None
     while True:
@@ -286,6 +340,10 @@ def main() -> None:
 
     summary_thread = threading.Thread(target=_daily_summary_loop, args=(base_url,), daemon=True)
     summary_thread.start()
+    notification_thread = threading.Thread(
+        target=_arm_notification_loop, args=(base_url,), daemon=True
+    )
+    notification_thread.start()
 
     offset = None
     while True:

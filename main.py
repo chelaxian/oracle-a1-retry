@@ -18,6 +18,7 @@ import requests
 from retry_status import (
     adjust_wait_after_error,
     ensure_wait_state,
+    mark_arm_instance,
     record_attempt,
 )
 
@@ -225,6 +226,8 @@ def create_instance_details_file_and_notify(instance, shape=ARM_SHAPE):
     arm_body = '\n'.join(details)
     body = arm_body if shape == ARM_SHAPE else micro_body
     write_into_file('INSTANCE_CREATED', body)
+    if shape == ARM_SHAPE:
+        mark_arm_instance(RETRY_STATUS_FILE, instance)
 
     # Generate HTML body for email
     html_body = generate_html_body(instance)
