@@ -184,7 +184,7 @@ def _country_block(country: str) -> str:
         f"\u2705 \u0423\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['successes']}</b>\n"
         f"\u274C \u041D\u0435\u0443\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['failures']}</b>\n"
         f"{inventory_block}"
-        f"{detected_arm_block}"
+        f"{_detected_arm_block(status)}"
         f"{wait_block}"
         f"{error_counts}"
         f"\U0001F553 \u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E (\u041C\u0421\u041A): <code>{updated}</code>\n"
