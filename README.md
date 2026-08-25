@@ -9,9 +9,9 @@
 - запуск `VM.Standard.A1.Flex` из конкретного boot volume, отдельно на каждую страну/тенант;
 - получение AD, compartment, subnet и настроек VNIC из очищенного HAR;
 - повтор только при временных ошибках capacity, с **адаптивным интервалом опроса** на страну (см. ниже);
-- остановка при ошибках прав или конфигурации;
+- остановка при ошибках прав или конфигурации; при неоднозначной ошибке запуска воркер сначала проверяет OCI API на уже созданную A1 ВМ;
 - `retry-status.json` на страну: запросы, успехи, ошибки, последний ответ, дата первого запроса, счётчик ошибок по типу кода (`InternalError`, `TooManyRequests`, `LimitExceeded` и т.д.), текущий адаптивный интервал и измеренный безопасный минимум;
-- один Telegram-бот на всех: `/status`, `/status uk`, `/status it`, `/status fr`, `/status uae`, `/status all`, `/restart <country|all>`, `/reset <country|all>`;
+- один Telegram-бот на всех: `/status`, `/status uk`, `/status it`, `/status fr`, `/status uae`, `/status all`, `/restart <country|all>`, `/reset <country|all>`; статус сам запрашивает OCI и показывает число ВМ в тенанте и число A1;
 - HTML-форматирование ответа бота (жирный, код, счётчик дней работы), время везде московское (МСК, UTC+3);
 - ежедневная сводка по всем странам в Telegram в 9:00 (Europe/Istanbul);
 - уже развёрнуты все 4 страны: UK, IT, FR, UAE — все под одним общим Telegram-ботом;
@@ -115,7 +115,7 @@ git clone https://github.com/YOUR_ACCOUNT/oracle-a1-retry.git
 cd oracle-a1-retry
 sudo install -d -m 700 /opt/oracle-instance-retry/runtime
 sudo install -d -m 755 /opt/oracle-instance-retry/source
-sudo cp main.py retry_status.py telegram_status_bot.py requirements.txt /opt/oracle-instance-retry/source/
+sudo cp main.py retry_status.py oci_inventory.py telegram_status_bot.py requirements.txt /opt/oracle-instance-retry/source/
 sudo python3 -m venv /opt/oracle-instance-retry/source/.venv
 sudo /opt/oracle-instance-retry/source/.venv/bin/pip install -r /opt/oracle-instance-retry/source/requirements.txt
 
@@ -172,10 +172,10 @@ sudo systemctl restart oracle-instance-telegram.service
 | `/status it` | Статус только по IT. |
 | `/status fr` | Статус только по FR (Marseille). |
 | `/status uae` | Статус только по UAE (Dubai). |
-| `/restart <country\|all>` | Перезапустить систeмd-сервис ретрая для страны (или для всех). Сбрасывает адаптивный интервал опроса до дефолта. |
-| `/reset <country\|all>` | Сбросить адаптивный интервал опроса до дефолта без перезапуска сервиса. |
+| `/restart <country\|all>` | Перезапустить systemd-сервис ретрая для страны (или для всех), сохраняя расчётный интервал и safe-minimum. |
+| `/reset <country\|all>` | Без перезапуска очистить расчётный интервал и safe-minimum до дефолтных 60 секунд. |
 
-Каждый блок статуса показывает: исход (успех/ошибка/в процессе), сколько дней воркер уже выполняется, число запросов, успехов, ошибок, текущий адаптивный интервал опроса (и измеренный безопасный минимум, если уже найден), разбивку неуспешных попыток по типу кода ошибки Oracle (например, сколько раз было `InternalError` — нет свободных ресурсов, а сколько `TooManyRequests` — упёрлись в лимит API), время последнего обновления (МСК) и текст последнего ответа Oracle.
+Каждый блок статуса показывает: исход (успех/ошибка/в процессе), сколько дней воркер уже выполняется, число запросов, успехов, ошибок, текущий адаптивный интервал опроса (и измеренный безопасный минимум, если уже найден), свежие количества активных ВМ и A1 в соответствующем тенанте, разбивку неуспешных попыток по типу кода ошибки Oracle, время последнего обновления (МСК) и текст последнего ответа Oracle.
 
 До настройки allowlist доступен только `/id`.
 

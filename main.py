@@ -26,6 +26,13 @@ load_dotenv('oci.env')
 
 ARM_SHAPE = "VM.Standard.A1.Flex"
 E2_MICRO_SHAPE = "VM.Standard.E2.1.Micro"
+DEFINITIVE_LAUNCH_FAILURE_CODES = {
+    "notauthenticated",
+    "unauthorized",
+    "notauthorizedornotfound",
+    "invalidparameter",
+    "invalidshapeconfig",
+}
 
 # Access loaded environment variables and strip white spaces
 OCI_CONFIG = os.getenv("OCI_CONFIG", "").strip()
@@ -247,7 +254,7 @@ def notify_on_failure(failure_msg):
         send_email('OCI INSTANCE CREATION SCRIPT: FAILED DUE TO AN ERROR', mail_body, EMAIL, EMAIL_PASSWORD)
 
 
-def check_instance_state_and_write(compartment_id, shape, states=('RUNNING', 'PROVISIONING'),
+def check_instance_state_and_write(compartment_id, shape, states=('RUNNING', 'PROVISIONING', 'STARTING'),
                                    tries=3):
     """Check the state of instances in the specified compartment and take action when a matching instance is found.
 
@@ -281,6 +288,18 @@ def check_instance_state_and_write(compartment_id, shape, states=('RUNNING', 'PR
             time.sleep(60)
 
     return False
+
+
+def should_check_for_created_instance_after_error(data):
+    """Whether an OCI launch error could hide a successfully-created A1 VM."""
+    code = str(data.get("code", "")).lower()
+    status = data.get("status")
+    if code in DEFINITIVE_LAUNCH_FAILURE_CODES:
+        return False
+    # 429/5xx capacity/rate-limit errors are unambiguously retryable and are
+    # checked by the normal success path. Other errors (notably LimitExceeded)
+    # can occur after Oracle has accepted a launch request, so verify first.
+    return not (code in {"toomanyrequests", "internalerror"} or status in {429, 500, 502, 503, 504})
 
 
 def handle_errors(command, data, log):
@@ -543,19 +562,30 @@ def launch_instance():
                 increment_failure=True,
                 error_code=srv_err.code or "Unknown",
             )
-            if srv_err.code == "LimitExceeded":                
-                logging_step5.info("Encoundered LimitExceeded Error checking if instance is created" \
-                                   "code :%s, message: %s, status: %s", srv_err.code, srv_err.message, srv_err.status)                
-                instance_exist_flag = check_instance_state_and_write(oci_tenancy, OCI_COMPUTE_SHAPE)
-                if instance_exist_flag:
-                    logging_step5.info("%s , exiting the program", srv_err.code)
-                    sys.exit()
-                logging_step5.info("Didn't find an instance , proceeding with retries")     
             data = {
                 "status": srv_err.status,
                 "code": srv_err.code,
                 "message": srv_err.message,
             }
+            if should_check_for_created_instance_after_error(data):
+                logging_step5.info(
+                    "Ambiguous OCI launch error; checking whether an A1 instance was created: %s",
+                    data,
+                )
+                try:
+                    instance_exist_flag = check_instance_state_and_write(
+                        oci_tenancy, OCI_COMPUTE_SHAPE, tries=1
+                    )
+                except oci.exceptions.ServiceError as check_err:
+                    logging_step5.warning(
+                        "Could not verify A1 inventory after ambiguous launch error: %s",
+                        check_err,
+                    )
+                else:
+                    if instance_exist_flag:
+                        logging_step5.info("A1 instance found after %s; exiting retry worker", srv_err.code)
+                        sys.exit()
+                    logging_step5.info("No A1 instance found; proceeding with retries")
             if not handle_errors("launch_instance", data, logging_step5):
                 raise
 

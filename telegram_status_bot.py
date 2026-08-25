@@ -25,6 +25,7 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
+from oci_inventory import get_instance_inventory
 from retry_status import load_status, reset_wait_state
 
 RUNTIME_ROOT = Path(os.getenv("RUNTIME_ROOT", "/opt/oracle-instance-retry/runtime")).resolve()
@@ -132,6 +133,23 @@ def _wait_state_block(status: dict) -> str:
     return line + "\n"
 
 
+def _instance_inventory_block(country: str) -> str:
+    """Fetch a fresh, read-only OCI inventory for the requested country."""
+    try:
+        inventory = get_instance_inventory(RUNTIME_ROOT / country)
+    except Exception as exc:
+        # A temporary OCI/API problem must not prevent the rest of /status.
+        return (
+            f"\U0001F5A5\ufe0f \u0412\u041c \u0432 \u0430\u043a\u043a\u0430\u0443\u043d\u0442\u0435: <code>"
+            f"\u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043f\u0440\u043e\u0432\u0435\u0440\u0438\u0442\u044c ({html.escape(type(exc).__name__)})</code>\n"
+        )
+    arm_states = ", ".join(inventory["armStates"]) or "\u043d\u0435\u0442"
+    return (
+        f"\U0001F5A5\ufe0f \u0412\u041c \u0432 \u0430\u043a\u043a\u0430\u0443\u043d\u0442\u0435: <b>{inventory['total']}</b>"
+        f" \u00b7 A1: <b>{inventory['arm']}</b> (<code>{html.escape(arm_states)}</code>)\n"
+    )
+
+
 def _country_block(country: str) -> str:
     status_file = RUNTIME_ROOT / country / "retry-status.json"
     status = load_status(status_file)
@@ -142,6 +160,7 @@ def _country_block(country: str) -> str:
     days = _days_running(status)
     error_counts = _error_counts_block(status)
     wait_block = _wait_state_block(status)
+    inventory_block = _instance_inventory_block(country)
     return (
         f"<b>{label}</b>\n"
         f"{icon} \u0421\u0442\u0430\u0442\u0443\u0441: <code>{html.escape(status['lastOutcome'])}</code>\n"
@@ -149,6 +168,7 @@ def _country_block(country: str) -> str:
         f"\U0001F501 \u0417\u0430\u043F\u0440\u043E\u0441\u043E\u0432: <b>{status['attempts']}</b>\n"
         f"\u2705 \u0423\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['successes']}</b>\n"
         f"\u274C \u041D\u0435\u0443\u0441\u043F\u0435\u0448\u043D\u044B\u0445: <b>{status['failures']}</b>\n"
+        f"{inventory_block}"
         f"{wait_block}"
         f"{error_counts}"
         f"\U0001F553 \u041E\u0431\u043D\u043E\u0432\u043B\u0435\u043D\u043E (\u041C\u0421\u041A): <code>{updated}</code>\n"
