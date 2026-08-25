@@ -301,6 +301,19 @@ def handle_errors(command, data, log):
     code = str(data.get("code", "")).lower()
     message = str(data.get("message", "")).lower()
     status = data.get("status")
+    if code == "limitexceeded":
+        # The tenancy quota check reported the A1 limit as already used.
+        # This is usually transient (a phantom reservation after a 5xx), but
+        # it can also mean the instance was just created elsewhere; the
+        # caller re-checks the instance list before retrying. Pause longer
+        # than a normal poll and do not touch the adaptive interval.
+        log.info(
+            "LimitExceeded for %s: quota may be temporarily occupied; waiting 300s and retrying: %s",
+            command,
+            data,
+        )
+        time.sleep(300)
+        return True
     retryable = (
         "capacity" in code or "capacity" in message or
         code in {"toomanyrequests", "internalerror"} or
