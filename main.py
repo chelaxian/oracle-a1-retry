@@ -6,6 +6,7 @@ import os
 import smtplib
 import sys
 import time
+import uuid
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -15,6 +16,7 @@ import oci
 import paramiko
 from dotenv import load_dotenv
 import requests
+from launch_diagnostics import collect_snapshot, request_summary, should_collect
 from retry_status import (
     adjust_wait_after_error,
     ensure_wait_state,
@@ -299,10 +301,11 @@ def should_check_for_created_instance_after_error(data):
     status = data.get("status")
     if code in DEFINITIVE_LAUNCH_FAILURE_CODES:
         return False
-    # 429/5xx capacity/rate-limit errors are unambiguously retryable and are
-    # checked by the normal success path. Other errors (notably LimitExceeded)
-    # can occur after Oracle has accepted a launch request, so verify first.
-    return not (code in {"toomanyrequests", "internalerror"} or status in {429, 500, 502, 503, 504})
+    # A capacity refusal and 429 are ordinary retry failures. Generic 5xx
+    # and unfamiliar errors deserve an inventory check; they are not proof
+    # of either successful creation or a temporary quota reservation.
+    message = str(data.get("message", "")).lower()
+    return not (code == "toomanyrequests" or status == 429 or "out of host capacity" in message)
 
 
 def handle_errors(command, data, log):
@@ -324,11 +327,8 @@ def handle_errors(command, data, log):
     message = str(data.get("message", "")).lower()
     status = data.get("status")
     if code == "limitexceeded":
-        # The tenancy quota check reported the A1 limit as already used.
-        # This is usually transient (a phantom reservation after a 5xx), but
-        # it can also mean the instance was just created elsewhere; the
-        # caller re-checks the instance list before retrying. Pause longer
-        # than a normal poll and do not touch the adaptive interval.
+        # Preserve the existing long pause, but do not assume the quota
+        # refusal is transient: its actual usage is captured separately.
         log.info(
             "LimitExceeded for %s: quota may be temporarily occupied; waiting 300s and retrying: %s",
             command,
@@ -505,6 +505,8 @@ def launch_instance():
         shape_config = oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=1, memory_in_gbs=1)
 
     while not instance_exist_flag:
+        attempt_id = uuid.uuid4().hex
+        launch_details = None
         try:
             record_attempt(RETRY_STATUS_FILE, outcome="attempting", increment_attempt=True)
             source_details = (
@@ -518,8 +520,7 @@ def launch_instance():
                     boot_volume_size_in_gbs=boot_volume_size,
                 )
             )
-            launch_instance_response = compute_client.launch_instance(
-                launch_instance_details=oci.core.models.LaunchInstanceDetails(
+            launch_details = oci.core.models.LaunchInstanceDetails(
                     availability_domain=next(oci_ad_names),
                     compartment_id=oci_tenancy,
                     create_vnic_details=oci.core.models.CreateVnicDetails(
@@ -544,6 +545,9 @@ def launch_instance():
                     metadata={
                         "ssh_authorized_keys": ssh_public_key},
                 )
+            launch_instance_response = compute_client.launch_instance(
+                launch_instance_details=launch_details,
+                opc_request_id=attempt_id,
             )
             if launch_instance_response.status == 200:
                 record_attempt(
@@ -569,7 +573,18 @@ def launch_instance():
                 "status": srv_err.status,
                 "code": srv_err.code,
                 "message": srv_err.message,
+                "opc_request_id": (getattr(srv_err, "headers", None) or {}).get("opc-request-id"),
+                "client_request_id": attempt_id,
             }
+            logging_step5.info("Launch attempt %s failed: %s", attempt_id, data)
+            if launch_details is not None and should_collect(data):
+                try:
+                    evidence = collect_snapshot(config, request_summary(launch_details), data, attempt_id)
+                    if evidence:
+                        logging_step5.info("OCI diagnostic snapshot saved: %s", evidence)
+                except Exception as diagnostic_error:
+                    # Evidence collection must never stop the retry worker.
+                    logging_step5.warning("OCI diagnostic collection failed: %s", type(diagnostic_error).__name__)
             if should_check_for_created_instance_after_error(data):
                 logging_step5.info(
                     "Ambiguous OCI launch error; checking whether an A1 instance was created: %s",

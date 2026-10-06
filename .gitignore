@@ -132,6 +132,7 @@ runtime/
 TG_TOKEN.txt
 Fingerprint.txt
 retry-status.json
+diagnostics/
 .venv
 env/
 venv/
