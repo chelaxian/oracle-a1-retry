@@ -105,6 +105,18 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertTrue(check({'code': 'InternalError', 'status': 500, 'message': 'An internal error occurred.'}))
         self.assertTrue(check({'code': 'LimitExceeded', 'status': 400}))
 
+    def test_launch_call_matches_installed_sdk_without_network(self):
+        tree = ast.parse(Path(__file__).with_name('main.py').read_text())
+        call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute) and n.func.attr == 'launch_instance')
+        client = oci.core.ComputeClient.__new__(oci.core.ComputeClient)
+        client.base_client = MagicMock()
+        client.retry_strategy = None
+        client.base_client.get_preferred_retry_strategy.return_value = None
+        context = {'compute_client': client, 'launch_details': oci.core.models.LaunchInstanceDetails()}
+        eval(compile(ast.Expression(body=call), '<launch-contract>', 'eval'), context)
+        client.base_client.call_api.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

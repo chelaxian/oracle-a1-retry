@@ -188,7 +188,8 @@ sudo systemctl restart oracle-instance-telegram.service
 
 ### Диагностика неоднозначных ошибок OCI
 
-Каждый запрос запуска получает свой `opc-request-id`. При `LimitExceeded`
+Каждая попытка получает локальный UUID; `opc-request-id` берётся из ответа
+OCI (SDK не поддерживает передачу этого заголовка в LaunchInstance). При `LimitExceeded`
 воркер сохраняет снимок в `runtime/<country>/diagnostics/*.json`.
 При других необычных ошибках, включая общий `InternalError` без
 `Out of host capacity`, снимок снимается не чаще раза в час.

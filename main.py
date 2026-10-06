@@ -547,7 +547,6 @@ def launch_instance():
                 )
             launch_instance_response = compute_client.launch_instance(
                 launch_instance_details=launch_details,
-                opc_request_id=attempt_id,
             )
             if launch_instance_response.status == 200:
                 record_attempt(
