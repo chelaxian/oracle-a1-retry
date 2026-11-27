@@ -522,7 +522,7 @@ def launch_instance():
             )
             launch_details = oci.core.models.LaunchInstanceDetails(
                     availability_domain=next(oci_ad_names),
-                    compartment_id=oci_tenancy,
+                    compartment_id=oci_compartment,
                     create_vnic_details=oci.core.models.CreateVnicDetails(
                         assign_public_ip=assign_public_ip,
                         assign_private_dns_record=assign_private_dns_record,
@@ -558,7 +558,7 @@ def launch_instance():
                 logging_step5.info(
                     "Command: launch_instance\nOutput: %s", launch_instance_response
                 )
-                instance_exist_flag = check_instance_state_and_write(oci_tenancy, OCI_COMPUTE_SHAPE)
+                instance_exist_flag = check_instance_state_and_write(oci_compartment, OCI_COMPUTE_SHAPE)
 
         except oci.exceptions.ServiceError as srv_err:
             record_attempt(
@@ -591,7 +591,7 @@ def launch_instance():
                 )
                 try:
                     instance_exist_flag = check_instance_state_and_write(
-                        oci_tenancy, OCI_COMPUTE_SHAPE, tries=1
+                        oci_compartment, OCI_COMPUTE_SHAPE, tries=1
                     )
                 except oci.exceptions.ServiceError as check_err:
                     logging_step5.warning(
