@@ -77,7 +77,7 @@ def discover_countries() -> list[str]:
     found = {
         entry.name.lower()
         for entry in RUNTIME_ROOT.iterdir()
-        if entry.is_dir() and (entry / "retry-status.json").is_file()
+        if entry.is_dir() and (entry / "retry-status.json").is_file() and not (entry / ".retry-disabled").exists()
     }
     ordered = [c for c in KNOWN_COUNTRY_ORDER if c in found]
     ordered += sorted(found - set(ordered))
